@@ -1,4 +1,5 @@
 import {
+  Alert,
   Button,
   Checkbox,
   Dialog,
@@ -15,6 +16,7 @@ import {
   TextField,
 } from "@mui/material";
 import { useEffect, useMemo, useState } from "react";
+import toast from "react-hot-toast";
 
 import {
   ensureAreaPrefixes,
@@ -29,7 +31,13 @@ import {
   getCollectedExportAreaOptions,
   getCollectedExportAreaScope,
   getDefaultCollectedExportAreaKeys,
+  resolveCollectedExportDefaults,
 } from "@/lib/collected-export-areas";
+import {
+  getCollectedExportDefaults,
+  saveCollectedExportDefaults,
+  resetCollectedExportDefaults,
+} from "@/services/collected-export-defaults.api";
 
 export const FILTER_STATUS = {
   ALL: "all",
@@ -105,6 +113,10 @@ export default function ExportModals({
   setPaymentStatus,
 }: ExportModalsProps) {
   const [selectedAreaKeys, setSelectedAreaKeys] = useState<string[] | null>(null);
+  const [defaultsReady, setDefaultsReady] = useState(false);
+  const [defaultsSaving, setDefaultsSaving] = useState(false);
+  const [defaultsError, setDefaultsError] = useState("");
+  const [defaultsReload, setDefaultsReload] = useState(0);
   const areaOptions = useMemo(() => getCollectedExportAreaOptions(userData), [userData]);
   const defaultAreaKeys = useMemo(() => getDefaultCollectedExportAreaKeys(areaOptions), [areaOptions]);
   const filterAreaKeys = selectedAreaKeys ?? defaultAreaKeys;
@@ -113,12 +125,30 @@ export default function ExportModals({
   useEffect(() => {
     if (!openExportCollected) {
       setSelectedAreaKeys(null);
+      setDefaultsReady(false);
+      setDefaultsError("");
+      return;
     }
-  }, [openExportCollected]);
+    if (!userData.length) return;
+    let active = true;
+    setDefaultsReady(false);
+    setDefaultsError("");
+    void getCollectedExportDefaults().then((saved) => {
+      if (!active) return;
+      const selection = resolveCollectedExportDefaults(userData, areaOptions, saved);
+      setSelectedAreaKeys(selection.areaKeys);
+      setSelectedCollectedUsers(selection.userIds);
+      setDefaultsReady(true);
+    }).catch(() => {
+      if (active) setDefaultsError("Không tải được mặc định xuất Excel. Hãy thử lại để tránh xuất sai danh sách.");
+    });
+    return () => { active = false; };
+  }, [openExportCollected, userData, areaOptions, setSelectedCollectedUsers, defaultsReload]);
 
   const filteredUsers = useMemo(() => filterCollectedExportUsers(userData, filterAreaKeys), [filterAreaKeys, userData]);
 
-  const isAllSelected = filteredUsers.length > 0 && selectedCollectedUsers.length === filteredUsers.length;
+  const isAllSelected = filteredUsers.length > 0 && filteredUsers.every((user) => selectedCollectedUsers.includes(user._id));
+  const defaultsBusy = !defaultsReady || defaultsSaving;
 
   const handleSelectAll = () => {
     if (isAllSelected) {
@@ -128,15 +158,35 @@ export default function ExportModals({
     setSelectedCollectedUsers(filteredUsers.map((user) => user._id));
   };
 
-  useEffect(() => {
-    if (!openExportCollected) return;
+  const selectAreas = (keys: string[]) => {
+    setSelectedAreaKeys(keys);
+    setSelectedCollectedUsers(filterCollectedExportUsers(userData, keys).map((user) => user._id));
+  };
 
-    if (filteredUsers.length > 0) {
-      setSelectedCollectedUsers(filteredUsers.map((user) => user._id));
-    } else {
-      setSelectedCollectedUsers([]);
-    }
-  }, [filteredUsers, openExportCollected, setSelectedCollectedUsers]);
+  const handleSaveDefaults = async () => {
+    if (defaultsBusy || !filterAreaKeys.length || !selectedCollectedUsers.length) return;
+    setDefaultsSaving(true);
+    try {
+      await saveCollectedExportDefaults({ areaKeys: filterAreaKeys, userIds: selectedCollectedUsers });
+      toast.success("Đã lưu mặc định cho tài khoản admin này, dùng lại được trên thiết bị khác.");
+    } catch {
+      toast.error("Không lưu được mặc định. Lựa chọn hiện tại vẫn giữ nguyên, hãy thử lại.");
+    } finally { setDefaultsSaving(false); }
+  };
+
+  const handleResetDefaults = async () => {
+    if (defaultsBusy) return;
+    setDefaultsSaving(true);
+    try {
+      await resetCollectedExportDefaults();
+      const selection = resolveCollectedExportDefaults(userData, areaOptions, null);
+      setSelectedAreaKeys(selection.areaKeys);
+      setSelectedCollectedUsers(selection.userIds);
+      toast.success("Đã khôi phục danh sách 6 người mặc định.");
+    } catch {
+      toast.error("Không đặt lại được mặc định. Vui lòng thử lại.");
+    } finally { setDefaultsSaving(false); }
+  };
 
   return (
     <>
@@ -166,11 +216,16 @@ export default function ExportModals({
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openExportCollected} onClose={() => setOpenExportCollected(false)} maxWidth="sm" fullWidth>
+      <Dialog open={openExportCollected} onClose={() => { if (!defaultsSaving) setOpenExportCollected(false); }} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ paddingBottom: 0, borderBottom: "1px solid #eee" }}>
           Xuất Excel Hóa Đơn Chọn Lọc
         </DialogTitle>
         <DialogContent sx={{ paddingTop: "16px !important" }}>
+          {defaultsError ? (
+            <Alert severity="error" sx={{ mb: 2 }} action={<Button color="inherit" size="small" onClick={() => setDefaultsReload((value) => value + 1)}>Thử lại</Button>}>
+              {defaultsError}
+            </Alert>
+          ) : !defaultsReady && <Alert severity="info" sx={{ mb: 2 }}>Đang tải danh sách mặc định...</Alert>}
           <div style={{ display: "flex", gap: "16px", marginBottom: "8px", alignItems: "center" }}>
             <div style={{ flex: 1 }}>
               <TextField
@@ -216,14 +271,14 @@ export default function ExportModals({
               <Select
                 multiple
                 displayEmpty
+                disabled={defaultsBusy}
                 value={filterAreaKeys}
                 label="Lọc theo Xã/Phường"
                 onChange={(event) => {
                   const value = event.target.value;
                   const keys = typeof value === "string" ? value.split(",") : value;
                   if (keys.includes("SELECT_ALL_AREAS")) return;
-                  setSelectedAreaKeys(keys);
-                  setSelectedCollectedUsers([]);
+                  selectAreas(keys);
                 }}
                 renderValue={(selected) => {
                   if (selected.length === 0) return "Chọn khu vực";
@@ -233,8 +288,7 @@ export default function ExportModals({
                 MenuProps={{ PaperProps: { sx: { maxHeight: 240 } }, MenuListProps: { dense: true } }}
               >
                 <MenuItem value="SELECT_ALL_AREAS" onClick={() => {
-                  setSelectedAreaKeys(allAreasSelected ? [] : areaOptions.map(([key]) => key));
-                  setSelectedCollectedUsers([]);
+                  selectAreas(allAreasSelected ? [] : areaOptions.map(([key]) => key));
                 }}>
                   <Checkbox checked={allAreasSelected} indeterminate={!allAreasSelected && filterAreaKeys.length > 0} size="small" />
                   <ListItemText primary={allAreasSelected ? "Bỏ chọn tất cả khu vực" : "Chọn tất cả khu vực"} />
@@ -257,19 +311,21 @@ export default function ExportModals({
                 <Select
                   multiple
                   displayEmpty
+                  disabled={defaultsBusy}
                   value={selectedCollectedUsers}
                   label="Người phụ trách"
                   onChange={(event) => {
                     const value = event.target.value;
-                    if (Array.isArray(value) && !value.includes("SELECT_ALL_OPTION")) {
-                      setSelectedCollectedUsers(value);
+                    const ids = typeof value === "string" ? value.split(",") : value;
+                    if (!ids.includes("SELECT_ALL_OPTION")) {
+                      setSelectedCollectedUsers(ids);
                     }
                   }}
                   renderValue={(selected) => {
                     if (selected.length === 0) {
                       return <span style={{ color: "#999" }}>Chưa chọn người nào</span>;
                     }
-                    if (selected.length === filteredUsers.length && filteredUsers.length > 0) {
+                    if (isAllSelected) {
                       return <strong>Đã chọn tất cả ({selected.length})</strong>;
                     }
 
@@ -309,6 +365,9 @@ export default function ExportModals({
                     ))
                   )}
                 </Select>
+                <FormHelperText>
+                  Ban đầu chọn 6 người Lấp Vò/Lai Vung. Bạn có thể đổi lựa chọn rồi bấm “Lưu làm mặc định”.
+                </FormHelperText>
               </FormControl>
 
               <FormControl fullWidth margin="dense" sx={{ flex: 1 }}>
@@ -327,12 +386,16 @@ export default function ExportModals({
             </div>
           </div>
         </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpenExportCollected(false)}>Huỷ</Button>
+        <DialogActions sx={{ px: 3, pb: 2, flexWrap: "wrap", gap: 1 }}>
+          <Button size="small" color="inherit" disabled={defaultsBusy} onClick={handleResetDefaults}>Đặt lại 6 người</Button>
+          <Button size="small" variant="outlined" disabled={defaultsBusy || !filterAreaKeys.length || !selectedCollectedUsers.length} onClick={handleSaveDefaults}>
+            {defaultsSaving ? "Đang lưu..." : "Lưu làm mặc định"}
+          </Button>
+          <Button disabled={defaultsSaving} onClick={() => setOpenExportCollected(false)}>Huỷ</Button>
           <Button
             variant="contained"
             color="success"
-            disabled={filterAreaKeys.length === 0 || selectedCollectedUsers.length === 0}
+            disabled={defaultsBusy || filterAreaKeys.length === 0 || selectedCollectedUsers.length === 0}
             onClick={() => handleExportCollectedConfirm(getCollectedExportAreaScope(userData, areaOptions, filterAreaKeys))}
           >
             Xuất Excel
