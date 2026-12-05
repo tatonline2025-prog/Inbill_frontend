@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Checkbox, FormControl, InputLabel, ListItemText, MenuItem, Select } from "@mui/material";
-import { ensureAreaPrefixes } from "@/lib/area-prefix";
+import { Button, Checkbox, FormControl, InputLabel, ListItemText, MenuItem, Select } from "@mui/material";
+import toast from "react-hot-toast";
+import { resolveHomeDefaultUserIds } from "@/lib/home-defaults";
+import { getHomeDefaults, saveHomeDefaults, resetHomeDefaults } from "@/services/home-defaults.api";
 
 import { useAuth } from "@/hooks/useAuth";
 import { dailyCollectionSummaryAPI, IDailyCollectionSummary } from "@/services/invoice.api";
@@ -24,6 +26,8 @@ export default function DailyCollectionTable() {
   const [dateTo, setDateTo] = useState(today);
   const [assignedUserIds, setAssignedUserIds] = useState<string[]>([]);
   const [initialized, setInitialized] = useState(false);
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const [initializationRevision, setInitializationRevision] = useState(0);
 
   const [rows, setRows] = useState<IDailyCollectionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,12 +48,10 @@ export default function DailyCollectionTable() {
       try {
         let defaults: string[] = [];
         if (isAdmin) {
-          const response = await fetchallUser();
+          const [response, saved] = await Promise.all([fetchallUser(), getHomeDefaults()]);
           if (cancelled) return;
-          const available = response.data.user.filter((item) => item.usertype === "internal");
-          defaults = available.filter((item) => ensureAreaPrefixes(item.areaPrefixes).some((entry) =>
-            ["Lấp Vò", "Lai Vung"].some((area) => entry.area.localeCompare(area, "vi", { sensitivity: "base" }) === 0)
-          )).map((item) => item._id);
+          const available = response.data.user.filter((item) => item.role === "user" && item.usertype === "internal");
+          defaults = resolveHomeDefaultUserIds(available, saved);
           setUsers(available);
           setAssignedUserIds(defaults);
         }
@@ -62,23 +64,23 @@ export default function DailyCollectionTable() {
         if (!cancelled) setRows(response.data);
       } catch (loadError) {
         console.error(loadError);
-        if (!cancelled) setError("Không tải được dữ liệu thống kê hoặc danh sách người phụ trách. Vui lòng tải lại trang.");
+        if (!cancelled) setError("Không tải được thống kê hoặc danh sách mặc định. Vui lòng thử lại.");
       } finally {
         if (!cancelled) setLoading(false);
       }
     };
     void initialize();
     return () => { cancelled = true; };
-  }, [userId, isAdmin]);
+  }, [userId, isAdmin, initializationRevision]);
 
-  const load = async () => {
-    if (!initialized || (isAdmin && assignedUserIds.length === 0)) return;
+  const load = async (selectedIds = assignedUserIds) => {
+    if (!initialized || (isAdmin && selectedIds.length === 0)) return;
     try {
       setLoading(true);
       setError(null);
       const params = {
         ...(mode === "range" ? { dateFrom, dateTo } : { days }),
-        ...(isAdmin ? { assignedUserIds } : {}),
+        ...(isAdmin ? { assignedUserIds: selectedIds } : {}),
       };
       const response = await dailyCollectionSummaryAPI(params);
       setRows(response.data);
@@ -89,6 +91,33 @@ export default function DailyCollectionTable() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const saveDefaults = async () => {
+    if (!isAdmin || !initialized || loading || savingDefaults || !assignedUserIds.length) return;
+    setSavingDefaults(true);
+    try {
+      await saveHomeDefaults(assignedUserIds);
+      toast.success("Đã lưu mặc định trang chủ cho tài khoản admin này.");
+      await load();
+    } catch {
+      toast.error("Không lưu được mặc định trang chủ. Lựa chọn hiện tại vẫn giữ nguyên.");
+    } finally { setSavingDefaults(false); }
+  };
+
+  const resetDefaults = async () => {
+    if (!isAdmin || !initialized || loading || savingDefaults) return;
+    setSavingDefaults(true);
+    try {
+      await resetHomeDefaults();
+      const defaults = resolveHomeDefaultUserIds(users, null);
+      setAssignedUserIds(defaults);
+      setRows([]);
+      toast.success("Đã đặt lại 6 người mặc định ở trang chủ.");
+      await load(defaults);
+    } catch {
+      toast.error("Không đặt lại được mặc định trang chủ. Vui lòng thử lại.");
+    } finally { setSavingDefaults(false); }
   };
 
   const totalCount = rows.reduce((sum, row) => sum + row.totalCount, 0);
@@ -171,7 +200,7 @@ export default function DailyCollectionTable() {
                 label="Người phụ trách"
                 multiple
                 value={assignedUserIds}
-                disabled={!initialized || loading}
+                disabled={!initialized || loading || savingDefaults}
                 onChange={(event) => {
                   const value = event.target.value;
                   const selected = typeof value === "string" ? value.split(",") : value;
@@ -205,11 +234,24 @@ export default function DailyCollectionTable() {
 
           <button
             className="rounded-lg bg-blue-600 px-5 py-2 font-bold text-white hover:bg-blue-700 disabled:opacity-50"
-            onClick={load}
-            disabled={loading || !initialized || (isAdmin && assignedUserIds.length === 0)}
+            onClick={() => load()}
+            disabled={loading || savingDefaults || !initialized || (isAdmin && assignedUserIds.length === 0)}
           >
             {loading ? "Đang tải..." : "Xem"}
           </button>
+          {isAdmin && (
+            <>
+              <Button variant="outlined" size="small" sx={{ minHeight: 40, textTransform: "none" }}
+                disabled={loading || savingDefaults || !initialized || assignedUserIds.length === 0}
+                onClick={saveDefaults}>
+                {savingDefaults ? "Đang lưu..." : "Lưu làm mặc định"}
+              </Button>
+              <Button color="inherit" size="small" sx={{ minHeight: 40, textTransform: "none" }}
+                disabled={loading || savingDefaults || !initialized} onClick={resetDefaults}>
+                Đặt lại 6 người
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -217,11 +259,14 @@ export default function DailyCollectionTable() {
         <p className="mb-3 text-xs text-gray-500">
           {initialized && assignedUserIds.length === 0
             ? "Chưa chọn người phụ trách. Hãy chọn ít nhất một người để xem thống kê."
-            : "Mặc định chọn người thuộc Lấp Vò, Lai Vung. Có thể chọn nhiều người rồi bấm Xem."}
+            : "Mặc định ban đầu gồm 6 người. Có thể chọn lại rồi bấm Xem hoặc Lưu làm mặc định. Cấu hình trang chủ lưu riêng với xuất Excel."}
         </p>
       )}
 
-      {error && <p className="mb-2 text-center text-red-600">{error}</p>}
+      {error && <div role="alert" className="mb-2 text-center text-red-600">
+        <p>{error}</p>
+        {!initialized && isAdmin && <Button size="small" onClick={() => setInitializationRevision((value) => value + 1)}>Thử lại</Button>}
+      </div>}
 
       {!loading && rows.length > 0 && (
         <div className="mb-4 grid gap-3 sm:grid-cols-2">
